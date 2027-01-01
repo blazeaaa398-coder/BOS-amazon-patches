@@ -29,12 +29,6 @@ internal object AppCompatibilities {
         apkFileType = ApkFileType.APKM,
     )
 
-    val ANGULUS = Compatibility(
-        name = "Angulus",
-        packageName = "com.drinkplusplus.angulus",
-        appIconColor = 0x2196F3,
-    )
-
     val BANDCAMP = Compatibility(
         name = "Bandcamp",
         packageName = "com.bandcamp.android",
@@ -80,12 +74,6 @@ internal object AppCompatibilities {
         )
     )
 
-    val NU_NL = Compatibility(
-        name = "NU.nl",
-        packageName = "nl.sanomamedia.android.nu",
-        appIconColor = 0xE2001A,
-    )
-
     val PHOTOSHOP_MIX = Compatibility(
         name = "Photoshop Mix",
         packageName = "com.adobe.photoshopmix",
@@ -112,8 +100,8 @@ internal object AppCompatibilities {
         packageName = "com.google.android.apps.photos",
         appIconColor = 0xFC3F3C,
         targets = listOf(
-            AppTarget(version = "7.92.0.977185651"),
-            AppTarget(version = "7.80.0.929302933")
+            AppTarget(version = "8.2.1.1030128190"),
+            AppTarget(version = "7.92.0.977185651")
         )
     )
 

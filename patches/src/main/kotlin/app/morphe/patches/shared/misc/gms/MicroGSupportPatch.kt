@@ -1,4 +1,7 @@
-/*
+/**
+ * Copyright 2026 De-Vanced
+ * https://github.com/RookieEnough/De-Vanced/pull/211
+ *
  * Forked from:
  * https://gitlab.com/ReVanced/revanced-patches/-/blob/main/patches/src/main/kotlin/app/revanced/patches/shared/misc/gms/GmsCoreSupportPatch.kt
  */
@@ -8,22 +11,22 @@ import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
-import app.morphe.patcher.patch.BytecodePatchBuilder
-import app.morphe.patcher.patch.BytecodePatchContext
 import app.morphe.patcher.patch.Patch
-import app.morphe.patcher.patch.ResourcePatchBuilder
-import app.morphe.patcher.patch.ResourcePatchContext
-import app.morphe.patcher.patch.bytecodePatch
-import app.morphe.patcher.patch.resourcePatch
+import app.morphe.patcher.patch.PatchDefinition
+import app.morphe.patcher.patch.document
+import app.morphe.patcher.patch.getAllClassesWithStrings
+import app.morphe.patcher.patch.mutableClassDefBy
+import app.morphe.patcher.patch.patch
+import app.morphe.patcher.patch.resourceFile
+import app.morphe.patcher.util.findMutableMethodOf
+import app.morphe.patcher.util.getReference
+import app.morphe.patcher.util.returnEarly
 import app.morphe.patches.all.misc.packagename.cloneAppPatch
 import app.morphe.patches.all.misc.packagename.setOrGetFallbackPackageName
 import app.morphe.patches.shared.misc.gms.Constants.ACTIONS
 import app.morphe.patches.shared.misc.gms.Constants.AUTHORITIES
 import app.morphe.patches.shared.misc.gms.Constants.PERMISSIONS
 import app.morphe.util.asSequence
-import app.morphe.util.findMutableMethodOf
-import app.morphe.util.getReference
-import app.morphe.util.returnEarly
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction21c
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
@@ -34,12 +37,18 @@ import org.w3c.dom.Element
 import org.w3c.dom.Node
 
 internal const val EXTENSION_CLASS_DESCRIPTOR =
-    "Lapp/morphe/extension/shared/patches/GmsCoreSupportPatch;"
+    "Lapp/morphe/extension/shared/patches/MicroGSupportPatch;"
 
 /**
- * Old vendor id for maximum backwards compatibility.
+ * Package name prefix of Morphe MicroG 8.0 and later. Older versions use "app.revanced".
  */
-internal const val GMS_CORE_VENDOR_GROUP_ID = "app.revanced"
+internal const val GMS_CORE_VENDOR_GROUP_ID = "app.morphe"
+
+/**
+ * Authority of the Google Photos Locked Folder provider.
+ * Unlike the other providers of the app, it does not start with the package name.
+ */
+private const val PHOTOS_LOCKED_FOLDER_AUTHORITY = "com.google.android.libraries.photos.api.mars"
 
 /**
  * A patch that allows patched Google apps to run without root and under a different package name
@@ -54,18 +63,18 @@ internal const val GMS_CORE_VENDOR_GROUP_ID = "app.revanced"
  * @param executeBlock The additional execution block of the patch.
  * @param block The additional block to build the patch.
  */
-fun gmsCoreSupportPatch(
+fun microGSupportPatch(
     fromPackageName: String,
     toPackageName: String,
     primeMethodFingerprint: Fingerprint? = null,
     earlyReturnFingerprints: Set<Fingerprint> = setOf(),
     mainActivityOnCreateFingerprint: Fingerprint,
-    extensionPatch: Patch<*>,
-    gmsCoreSupportResourcePatchFactory: (MutableMap<String, String>) -> Patch<*>,
-    executeBlock: BytecodePatchContext.() -> Unit = {},
-    block: BytecodePatchBuilder.() -> Unit = {},
-) = bytecodePatch(
-    name = "GmsCore support",
+    extensionPatch: Patch,
+    microGSupportResourcePatchFactory: (MutableMap<String, String>) -> Patch,
+    executeBlock: () -> Unit = {},
+    block: PatchDefinition.() -> Unit = {},
+) = patch(
+    name = "MicroG support",
     description = "Allows the app to work without root by using a different package name when patched " +
         "using a GmsCore instead of Google Play Services.",
 ) {
@@ -74,7 +83,7 @@ fun gmsCoreSupportPatch(
 
     dependsOn(
         cloneAppPatch,
-        gmsCoreSupportResourcePatchFactory(appPermissionReplacements),
+        microGSupportResourcePatchFactory(appPermissionReplacements),
         extensionPatch,
     )
 
@@ -117,32 +126,20 @@ fun gmsCoreSupportPatch(
             "com.google.android.gms",
             in PERMISSIONS,
             in ACTIONS,
-            in AUTHORITIES,
                 -> referencedString.replace("com.google", GMS_CORE_VENDOR_GROUP_ID)
 
-            // No vendor prefix for whatever reason...
-            "subscribedfeeds" -> "$GMS_CORE_VENDOR_GROUP_ID.subscribedfeeds"
-            else -> null
+            else -> AUTHORITIES[referencedString]
         }
 
         fun contentUrisTransform(str: String): String? {
             // only when content:// uri
             if (str.startsWith("content://")) {
                 // check if matches any authority
-                for (authority in AUTHORITIES) {
+                for ((authority, newAuthority) in AUTHORITIES) {
                     val uriPrefix = "content://$authority"
                     if (str.startsWith(uriPrefix)) {
-                        return str.replace(
-                            uriPrefix,
-                            "content://${authority.replace("com.google", GMS_CORE_VENDOR_GROUP_ID)}",
-                        )
+                        return str.replace(uriPrefix, "content://$newAuthority")
                     }
-                }
-
-                // gms also has a 'subscribedfeeds' authority, check for that one too
-                val subFeedsUriPrefix = "content://subscribedfeeds"
-                if (str.startsWith(subFeedsUriPrefix)) {
-                    return str.replace(subFeedsUriPrefix, "content://$GMS_CORE_VENDOR_GROUP_ID.subscribedfeeds")
                 }
             }
 
@@ -152,9 +149,11 @@ fun gmsCoreSupportPatch(
         fun appPermissionTransform(string: String): String? = appPermissionReplacements[string]
 
         fun packageNameTransform(fromPackageName: String, toPackageName: String): (String) -> String? = { string ->
-            when (string) {
+            // The string is either only the authority, or a content URI with the authority.
+            when (string.removePrefix("content://").substringBefore('/')) {
                 "$fromPackageName.SuggestionProvider",
                 "$fromPackageName.fileprovider",
+                "$fromPackageName.mars.contentprovider.local_locked_media",
                     -> string.replace(fromPackageName, toPackageName)
 
                 else -> null
@@ -226,7 +225,7 @@ fun gmsCoreSupportPatch(
         )
 
         // Change the vendor of GmsCore in the extension.
-        GmsCoreSupportFingerprint.method.returnEarly(
+        MicroGSupportFingerprint.method.returnEarly(
             GMS_CORE_VENDOR_GROUP_ID
         )
 
@@ -492,7 +491,7 @@ private object Constants {
     )
 
     /**
-     * All content provider authorities.
+     * All content provider authorities, and the authorities they are changed to.
      */
     val AUTHORITIES = setOf(
         "com.google.android.gms.auth.accounts",
@@ -501,6 +500,10 @@ private object Constants {
         "com.google.android.gms.phenotype",
         "com.google.android.gsf.gservices",
         "com.google.settings",
+    ).associateWith { it.replace("com.google", GMS_CORE_VENDOR_GROUP_ID) } + mapOf(
+        // No vendor prefix for whatever reason...
+        "subscribedfeeds" to "$GMS_CORE_VENDOR_GROUP_ID.subscribedfeeds",
+        PHOTOS_LOCKED_FOLDER_AUTHORITY to "$GMS_CORE_VENDOR_GROUP_ID.android.apps.photos.api.mars",
     )
 }
 
@@ -514,14 +517,14 @@ private object Constants {
  * @param executeBlock The additional execution block of the patch.
  * @param block The additional block to build the patch.
  */
-fun gmsCoreSupportResourcePatch(
+fun microGSupportResourcePatch(
     fromPackageName: String,
     toPackageName: String,
     spoofedPackageSignature: String,
     appPermissionReplacements: MutableMap<String, String>,
-    executeBlock: ResourcePatchContext.() -> Unit = {},
-    block: ResourcePatchBuilder.() -> Unit = {},
-) = resourcePatch {
+    executeBlock: () -> Unit = {},
+    block: PatchDefinition.() -> Unit = {},
+) = patch {
     dependsOn(
         cloneAppPatch
     )
@@ -576,11 +579,11 @@ fun gmsCoreSupportResourcePatch(
                 "package=\"$fromPackageName" to "package=\"$packageName",
                 "android:authorities=\"$fromPackageName" to "android:authorities=\"$packageName",
                 "com.google.android.c2dm" to "$GMS_CORE_VENDOR_GROUP_ID.android.c2dm",
-                "com.google.android.libraries.photos.api.mars" to "$GMS_CORE_VENDOR_GROUP_ID.android.apps.photos.api.mars",
+                PHOTOS_LOCKED_FOLDER_AUTHORITY to AUTHORITIES.getValue(PHOTOS_LOCKED_FOLDER_AUTHORITY),
                 "</queries>" to "<package android:name=\"$GMS_CORE_VENDOR_GROUP_ID.android.gms\"/></queries>",
             )
 
-            val manifest = get("AndroidManifest.xml")
+            val manifest = resourceFile("AndroidManifest.xml")
             manifest.writeText(
                 transformations.entries.fold(manifest.readText()) { acc, (from, to) ->
                     acc.replace(
